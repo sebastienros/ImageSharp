@@ -224,7 +224,7 @@ public partial class SimdUtilsTests
     }
 
     [Fact]
-    public void BulkConvertNormalizedFloatToByteRoundsMidpointsAwayFromZero()
+    public void BulkConvertNormalizedFloatToByteRoundsMidpointsToEven()
     {
         float[] midpointValues = [.. Enumerable.Range(0, byte.MaxValue).Select(x => (x + 0.5F) / byte.MaxValue)];
         float[] source = new float[1024];
@@ -235,7 +235,9 @@ public partial class SimdUtilsTests
         {
             int value = i % midpointValues.Length;
             source[i] = midpointValues[value];
-            expected[i] = (byte)(value + 1);
+
+            // Each source is the midpoint value + 0.5 after the scale by 255. A midpoint rounds to the even byte.
+            expected[i] = (byte)Math.Round(value + 0.5D, MidpointRounding.ToEven);
         }
 
         SimdUtils.NormalizedFloatToByteSaturate(source, actual);
@@ -244,7 +246,7 @@ public partial class SimdUtilsTests
     }
 
     [Fact]
-    public void BulkConvertFloatToByteRoundsMidpointsAwayFromZeroAndClampsOverflows()
+    public void BulkConvertFloatToByteRoundsMidpointsToEvenAndClampsOverflows()
     {
         float[] source = new float[1027];
         byte[] expected = new byte[source.Length];
@@ -254,12 +256,106 @@ public partial class SimdUtilsTests
         {
             float value = (i % 258) - .5F;
             source[i] = value;
-            expected[i] = (byte)Math.Min(byte.MaxValue, Math.Max(0, value + .5F));
+            // Each value is an exact midpoint. It rounds to the even integer, then clamps to the byte range.
+            expected[i] = (byte)Math.Clamp(Math.Round(value, MidpointRounding.ToEven), 0, byte.MaxValue);
         }
 
         SimdUtils.FloatToByteSaturate(source, actual);
 
         Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void ByteToNormalizedFloat_EveryShortLength_MatchesOracle_AtEveryVectorWidth() =>
+        FeatureTestRunner.RunWithHwIntrinsicsFeature(
+            RunByteToNormalizedFloatEveryShortLength,
+            HwIntrinsics.AllowAll | HwIntrinsics.DisableAVX512F | HwIntrinsics.DisableAVX2 | HwIntrinsics.DisableHWIntrinsic);
+
+    [Fact]
+    public void FloatToByteSaturate_EveryShortLength_MatchesOracle_AtEveryVectorWidth() =>
+        FeatureTestRunner.RunWithHwIntrinsicsFeature(
+            RunFloatToByteSaturateEveryShortLength,
+            HwIntrinsics.AllowAll | HwIntrinsics.DisableAVX512F | HwIntrinsics.DisableAVX2 | HwIntrinsics.DisableHWIntrinsic);
+
+    private static void RunByteToNormalizedFloatEveryShortLength()
+    {
+        // The lengths cover rows shorter than one main-loop step and every tail length after whole steps (64, 32, or 16 bytes
+        // per step). Thus, each narrower step, the 4-byte steps, and the scalar remainder of 1 to 3 bytes run.
+        Random random = new(42);
+        for (int count = 0; count <= 130; count++)
+        {
+            byte[] source = new byte[count];
+            random.NextBytes(source);
+            float[] result = new float[count];
+            float[] expected = [.. source.Select(b => (float)(b / (double)byte.MaxValue))];
+
+            SimdUtils.ByteToNormalizedFloat(source, result);
+
+            Assert.Equal(expected, result);
+
+            // The alpha forms take whole RGBA pixels; the oracle applies the operator to each pixel of the oracle row.
+            int pixelBytes = count & ~3;
+            float[] associated = new float[pixelBytes];
+            SimdUtils.ByteToNormalizedFloat<PixelOperations.AssociateOperator>(source.AsSpan(0, pixelBytes), associated);
+            for (int i = 0; i < pixelBytes; i += 4)
+            {
+                Vector128<float> pixel = PixelOperations.AssociateOperator.Apply(Vector128.Create(expected, i));
+                Assert.Equal(pixel, Vector128.Create(associated, i));
+            }
+        }
+    }
+
+    private static void RunFloatToByteSaturateEveryShortLength()
+    {
+        Random random = new(43);
+        float[] specials =
+        [
+            float.NaN, float.PositiveInfinity, float.NegativeInfinity, -0F, 0F, 1F, -1F, 2F, 1e30F, .5F / byte.MaxValue, 254.5F / byte.MaxValue
+        ];
+
+        // Scalar rule of the conversion: NaN to 0, clamp to [0, 1], scale by 255, then round to the nearest integer with ties
+        // to even.
+        static byte Oracle(float x)
+        {
+            float clamped = x >= 0F ? (x > 1F ? 1F : x) : 0F;
+            return (byte)MathF.Round(clamped * byte.MaxValue, MidpointRounding.ToEven);
+        }
+
+        for (int count = 0; count <= 130; count++)
+        {
+            float[] source = new float[count];
+            for (int i = 0; i < count; i++)
+            {
+                source[i] = random.Next(5) == 0 ? specials[random.Next(specials.Length)] : (float)((random.NextDouble() * 1.5) - .25);
+            }
+
+            byte[] result = new byte[count];
+            SimdUtils.NormalizedFloatToByteSaturate(source, result);
+
+            Assert.Equal([.. source.Select(Oracle)], result);
+
+            // The byte-magnitude form (scale 1, used for associated pixels) clamps to [0, 255] and then rounds the same way.
+            // Every third value is an exact midpoint, so the tail steps must round ties to even.
+            float[] magnitudes = [.. source.Select((x, i) => i % 3 == 0 ? (i % 258) - .5F : x * byte.MaxValue)];
+            byte[] magnitudeResult = new byte[count];
+            SimdUtils.FloatToByteSaturate(magnitudes, magnitudeResult);
+            Assert.Equal(
+                [.. magnitudes.Select(x => (byte)MathF.Round(x >= 0F ? (x > byte.MaxValue ? byte.MaxValue : x) : 0F, MidpointRounding.ToEven))],
+                magnitudeResult);
+
+            // The unassociate form takes whole RGBA pixels: the operator per pixel, then the same rule per component.
+            int pixelFloats = count & ~3;
+            byte[] unassociated = new byte[pixelFloats];
+            SimdUtils.NormalizedFloatToByteSaturate<PixelOperations.UnassociateOperator>(source.AsSpan(0, pixelFloats), unassociated);
+            for (int i = 0; i < pixelFloats; i += 4)
+            {
+                Vector128<float> pixel = PixelOperations.UnassociateOperator.Apply(Vector128.Create(source, i));
+                for (int c = 0; c < 4; c++)
+                {
+                    Assert.Equal(Oracle(pixel.GetElement(c)), unassociated[i + c]);
+                }
+            }
+        }
     }
 
     [Theory]
