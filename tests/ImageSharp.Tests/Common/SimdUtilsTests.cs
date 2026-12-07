@@ -279,8 +279,8 @@ public partial class SimdUtilsTests
 
     private static void RunByteToNormalizedFloatEveryShortLength()
     {
-        // The lengths cover rows shorter than one main-loop step and every tail length after whole steps
-        // (64, 32, or 16 bytes per step), so each narrower step and the final single bytes run.
+        // The lengths cover rows shorter than one main-loop step and every tail length after whole steps (64, 32, or 16 bytes
+        // per step). Thus, each narrower step, the 4-byte steps, and the scalar remainder of 1 to 3 bytes run.
         Random random = new(42);
         for (int count = 0; count <= 130; count++)
         {
@@ -290,6 +290,7 @@ public partial class SimdUtilsTests
             float[] expected = [.. source.Select(b => (float)(b / (double)byte.MaxValue))];
 
             SimdUtils.ByteToNormalizedFloat(source, result);
+
             Assert.Equal(expected, result);
 
             // The alpha forms take whole RGBA pixels; the oracle applies the operator to each pixel of the oracle row.
@@ -298,7 +299,7 @@ public partial class SimdUtilsTests
             SimdUtils.ByteToNormalizedFloat<PixelOperations.AssociateOperator>(source.AsSpan(0, pixelBytes), associated);
             for (int i = 0; i < pixelBytes; i += 4)
             {
-                Vector128<float> pixel = PixelOperations.AssociateOperator.Apply(Vector128.Create(expected[i], expected[i + 1], expected[i + 2], expected[i + 3]));
+                Vector128<float> pixel = PixelOperations.AssociateOperator.Apply(Vector128.Create(expected, i));
                 Assert.Equal(pixel, Vector128.Create(associated, i));
             }
         }
@@ -307,13 +308,17 @@ public partial class SimdUtilsTests
     private static void RunFloatToByteSaturateEveryShortLength()
     {
         Random random = new(43);
-        float[] specials = [float.NaN, float.PositiveInfinity, float.NegativeInfinity, -0F, 0F, 1F, -1F, 2F, 1e30F, .5F / byte.MaxValue, 254.5F / byte.MaxValue];
+        float[] specials =
+        [
+            float.NaN, float.PositiveInfinity, float.NegativeInfinity, -0F, 0F, 1F, -1F, 2F, 1e30F, .5F / byte.MaxValue, 254.5F / byte.MaxValue
+        ];
 
-        // Scalar rule of the conversion: NaN to 0, clamp to [0, 1], then truncate(x * 255 + 0.5).
+        // Scalar rule of the conversion: NaN to 0, clamp to [0, 1], scale by 255, then round to the nearest integer with ties
+        // to even.
         static byte Oracle(float x)
         {
             float clamped = x >= 0F ? (x > 1F ? 1F : x) : 0F;
-            return (byte)((clamped * byte.MaxValue) + .5F);
+            return (byte)MathF.Round(clamped * byte.MaxValue, MidpointRounding.ToEven);
         }
 
         for (int count = 0; count <= 130; count++)
@@ -326,13 +331,17 @@ public partial class SimdUtilsTests
 
             byte[] result = new byte[count];
             SimdUtils.NormalizedFloatToByteSaturate(source, result);
+
             Assert.Equal([.. source.Select(Oracle)], result);
 
             // The byte-magnitude form (scale 1, used for associated pixels) clamps to [0, 255] and then rounds the same way.
-            float[] magnitudes = [.. source.Select(x => x * byte.MaxValue)];
+            // Every third value is an exact midpoint, so the tail steps must round ties to even.
+            float[] magnitudes = [.. source.Select((x, i) => i % 3 == 0 ? (i % 258) - .5F : x * byte.MaxValue)];
             byte[] magnitudeResult = new byte[count];
             SimdUtils.FloatToByteSaturate(magnitudes, magnitudeResult);
-            Assert.Equal([.. magnitudes.Select(x => (byte)((x >= 0F ? (x > byte.MaxValue ? byte.MaxValue : x) : 0F) + .5F))], magnitudeResult);
+            Assert.Equal(
+                [.. magnitudes.Select(x => (byte)MathF.Round(x >= 0F ? (x > byte.MaxValue ? byte.MaxValue : x) : 0F, MidpointRounding.ToEven))],
+                magnitudeResult);
 
             // The unassociate form takes whole RGBA pixels: the operator per pixel, then the same rule per component.
             int pixelFloats = count & ~3;
